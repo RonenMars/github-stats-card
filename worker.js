@@ -53,33 +53,40 @@ async function fetchStats(username, token) {
   );
   const years = yearsData.user.contributionsCollection.contributionYears;
 
-  // Build one aliased query for all per-year commit + review sums.
-  const yearFields = years
-    .map(
-      (y) => `y${y}: contributionsCollection(from:"${y}-01-01T00:00:00Z", to:"${y}-12-31T23:59:59Z"){
-        totalCommitContributions totalPullRequestReviewContributions }`
-    )
-    .join("\n");
+  // One query per year, in parallel: a single aliased query takes ~6s uncached,
+  // past camo's ~4s timeout, which leaves a broken image in the README.
+  const [base, ...perYear] = await Promise.all([
+    gql(
+      token,
+      `query($login:String!){
+        user(login:$login){
+          repositories(ownerAffiliations:OWNER, privacy:PUBLIC){ totalCount }
+          prAll: pullRequests{ totalCount }
+          prMerged: pullRequests(states:MERGED){ totalCount }
+        }
+      }`,
+      { login: username }
+    ),
+    ...years.map((y) =>
+      gql(
+        token,
+        `query($login:String!){
+          user(login:$login){
+            contributionsCollection(from:"${y}-01-01T00:00:00Z", to:"${y}-12-31T23:59:59Z"){
+              totalCommitContributions totalPullRequestReviewContributions }
+          }
+        }`,
+        { login: username }
+      )
+    ),
+  ]);
 
-  const data = await gql(
-    token,
-    `query($login:String!){
-      user(login:$login){
-        repositories(ownerAffiliations:OWNER, privacy:PUBLIC){ totalCount }
-        prAll: pullRequests{ totalCount }
-        prMerged: pullRequests(states:MERGED){ totalCount }
-        ${yearFields}
-      }
-    }`,
-    { login: username }
-  );
-
-  const u = data.user;
+  const u = base.user;
   let commits = 0;
   let reviews = 0;
-  for (const y of years) {
-    commits += u[`y${y}`].totalCommitContributions;
-    reviews += u[`y${y}`].totalPullRequestReviewContributions;
+  for (const d of perYear) {
+    commits += d.user.contributionsCollection.totalCommitContributions;
+    reviews += d.user.contributionsCollection.totalPullRequestReviewContributions;
   }
 
   return {
